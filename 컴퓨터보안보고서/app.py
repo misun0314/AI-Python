@@ -10,10 +10,9 @@
 
 import os
 import re
-import uuid
 from datetime import datetime, timedelta, timezone
 
-import gspread
+import requests
 import pandas as pd
 import streamlit as st
 
@@ -71,7 +70,7 @@ AREA_ICON = {"IoT 보안": "📡", "AI 보안": "🤖"}
 # 상태값
 ST_FIXED, ST_PENDING, ST_OK, ST_REJECT = "확정", "승인 대기", "승인", "반려"
 ST_CANCEL, ST_VOID = "취소", "무효(중복)"
-# 시트의 행은 절대 지우지 않음(행 번호가 밀려 다른 학생 행을 건드리는 사고 방지) → 상태만 바꿈
+# 시트의 행은 지우지 않고 상태만 바꿈(기록 보존)
 KIND_LIST, KIND_SELF = "목록", "자율"
 
 # 구글 시트 열 구성
@@ -84,7 +83,9 @@ DEFAULT_SETTINGS = {"capacity": "1", "is_open": "1", "allow_self": "1", "deadlin
 
 
 # ─────────────────────────────────────────────
-# 구글 시트 연결
+# 저장소: 구글 시트 + Apps Script 웹 앱
+#   신청·취소·중복 검사는 Apps Script가 잠금(LockService)을 걸고 처리하므로
+#   여러 학생이 동시에 눌러도 같은 주제가 겹치지 않습니다.
 # ─────────────────────────────────────────────
 def secret(path, default=None):
     try:
@@ -96,229 +97,101 @@ def secret(path, default=None):
         return default
 
 
-@st.cache_resource(show_spinner=False)
-def get_spreadsheet():
-    if os.environ.get("FAKE_GSHEETS"):  # 개발·테스트용
-        import fake_gsheets
-        return fake_gsheets.open_spreadsheet()
-    creds = secret("gcp_service_account")
-    url = secret("gsheets.spreadsheet_url")
-    if not creds or not url:
-        return None
-    gc = gspread.service_account_from_dict(dict(creds))
-    return gc.open_by_url(url)
+def gas_conf():
+    url = os.environ.get("GAS_URL") or secret("gas.url")
+    token = os.environ.get("GAS_TOKEN") or secret("gas.token")
+    return url, token
 
 
-@st.cache_resource(show_spinner=False)
-def get_ws(name, header_key):
-    header = {"sel": SEL_HEADER, "set": SET_HEADER}[header_key]
-    sh = get_spreadsheet()
+def api(action, **payload) -> dict:
+    url, token = gas_conf()
     try:
-        ws = sh.worksheet(name)
-    except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=name, rows=200, cols=len(header))
-    if not ws.row_values(1):
-        ws.append_row(header, value_input_option="RAW")
-    return ws
-
-
-def sel_ws():
-    return get_ws(SEL_SHEET, "sel")
-
-
-def set_ws():
-    return get_ws(SET_SHEET, "set")
-
-
-def _to_df(values, header):
-    rows = values[1:] if values else []
-    rows = [(r + [""] * len(header))[: len(header)] for r in rows]
-    df = pd.DataFrame(rows, columns=header)
-    df["_row"] = range(2, len(df) + 2)  # 시트의 실제 행 번호
-    return df
-
-
-def read_selections_fresh() -> pd.DataFrame:
-    return _to_df(sel_ws().get_all_values(), SEL_HEADER)
+        r = requests.post(url, json={"token": token, "action": action, **payload}, timeout=40)
+        return r.json()
+    except ValueError:
+        return {"ok": False, "msg": "Apps Script 응답을 읽지 못했습니다. 웹 앱 배포의 '액세스 권한'이 "
+                                    "'모든 사용자'인지, 주소가 /exec 로 끝나는지 확인하세요."}
+    except requests.RequestException as e:
+        return {"ok": False, "msg": f"Apps Script에 연결하지 못했습니다. 잠시 후 다시 시도하세요. ({e})"}
 
 
 @st.cache_data(ttl=10, show_spinner=False)
-def read_selections() -> pd.DataFrame:
-    return read_selections_fresh()
+def read_all() -> dict:
+    d = api("read")
+    if not d.get("ok"):
+        raise RuntimeError(d.get("msg", "알 수 없는 오류"))
+    return d
 
 
-@st.cache_data(ttl=30, show_spinner=False)
-def read_settings() -> dict:
-    vals = set_ws().get_all_values()[1:]
-    s = dict(DEFAULT_SETTINGS)
-    s.update({r[0]: r[1] for r in vals if len(r) >= 2 and r[0]})
-    return s
+def _to_df(rows):
+    rows = [(list(r) + [""] * len(SEL_HEADER))[: len(SEL_HEADER)] for r in rows]
+    df = pd.DataFrame(rows, columns=SEL_HEADER).astype(str)
+    df["_row"] = range(2, len(df) + 2)
+    return df
 
 
 def clear_cache():
-    read_selections.clear()
-    read_settings.clear()
+    read_all.clear()
 
 
-def set_setting(key, value):
-    ws = set_ws()
-    vals = ws.get_all_values()
-    for i, r in enumerate(vals[1:], start=2):
-        if r and r[0] == key:
-            ws.update_cell(i, 2, str(value))
-            return
-    ws.append_row([key, str(value)], value_input_option="RAW")
+def read_selections() -> pd.DataFrame:
+    return _to_df(read_all()["selections"])
 
 
-def col(name):
-    return SEL_HEADER.index(name) + 1
+def read_selections_fresh() -> pd.DataFrame:
+    clear_cache()
+    return read_selections()
+
+
+def read_settings() -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    s.update(read_all().get("settings", {}))
+    return s
+
+
+def _done(d):
+    clear_cache()
+    return bool(d.get("ok")), d.get("msg", "")
+
+
+def apply_listed(sid, name, topic_id):
+    return _done(api("apply_listed", sid=sid, name=name, topic=TOPIC_BY_ID[topic_id]))
+
+
+def apply_self(sid, name, area, title, question, keywords, reason):
+    return _done(api("apply_self", sid=sid, name=name, area=area, title=title, question=question,
+                     keywords=keywords, reason=reason,
+                     listed_titles=[[t["id"], t["title"]] for t in TOPICS]))
+
+
+def cancel(sid, name):
+    return _done(api("cancel", sid=sid, name=name))
+
+
+def update_row(token, **fields):
+    return _done(api("update", row_token=token, fields=fields))
 
 
 def mark_by_token(token, status):
-    """행을 지우지 않고 상태만 바꿈. 쓰기 전에 그 행의 token을 다시 확인."""
-    df = read_selections_fresh()
-    hit = df[df["token"] == token]
-    for r in hit["_row"]:
-        r = int(r)
-        row = sel_ws().row_values(r)
-        if len(row) >= col("token") and row[col("token") - 1] == token:
-            sel_ws().update_cell(r, col("상태"), status)
+    return update_row(token, 상태=status)
 
 
-def now_str():
-    return datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+def save_settings(values: dict):
+    return _done(api("set_settings", values={k: str(v) for k, v in values.items()}))
 
 
-def norm(s: str) -> str:
-    """제목 비교용: 공백·기호 제거, 소문자"""
-    return re.sub(r"[\s\W_]+", "", s).lower()
+def reset_all():
+    return _done(api("reset"))
 
 
 def active(df):
-    """자리를 차지하는 신청: 반려·취소·무효 제외"""
+    """자리를 차지하는 신청: 반려·취소 제외"""
     return df[~df["상태"].isin([ST_REJECT, ST_CANCEL, ST_VOID])]
 
 
 def live(df):
-    """학생에게 보여 줄 신청: 취소·무효 제외(반려는 메모 확인용으로 포함)"""
+    """학생에게 보여 줄 신청: 취소 제외(반려는 메모 확인용으로 포함)"""
     return df[~df["상태"].isin([ST_CANCEL, ST_VOID])]
-
-
-# ─────────────────────────────────────────────
-# 신청 처리 (구글 시트는 잠금이 없으므로 '쓰고 → 다시 읽어 확인' 방식)
-# ─────────────────────────────────────────────
-def _precheck_student(sid):
-    df = read_selections_fresh()
-    mine = active(df)[active(df)["학번"] == sid]  # 반려·취소된 신청은 새로 신청 가능
-    if not mine.empty:
-        r = mine.iloc[0]
-        return f"이미 [{r['주제번호']}] {r['주제명']} 주제를 신청했습니다. 바꾸려면 먼저 신청을 취소하세요.", df
-    return None, df
-
-
-def _verify_after_write(token, sid, check):
-    """방금 쓴 행이 규칙을 지키는지 다시 읽어 확인. 어기면 내 행을 지움."""
-    df = read_selections_fresh()
-    mine_rows = active(df)[active(df)["학번"] == sid].sort_values("_row")
-    if mine_rows.empty or mine_rows.iloc[0]["token"] != token:
-        mark_by_token(token, ST_VOID)
-        return False, "같은 학번으로 이미 신청된 내역이 있습니다. '내 신청 확인'에서 확인하세요."
-    err = check(df)
-    if err:
-        mark_by_token(token, ST_VOID)
-        return False, err
-    return True, None
-
-
-def apply_listed(sid, name, topic_id, capacity):
-    err, df = _precheck_student(sid)
-    if err:
-        return False, err
-    if len(active(df)[active(df)["주제번호"] == topic_id]) >= capacity:
-        return False, f"[{topic_id}] 주제는 이미 마감되었습니다. 다른 주제를 골라 주세요."
-    t = TOPIC_BY_ID[topic_id]
-    token = uuid.uuid4().hex
-    sel_ws().append_row(
-        [sid, name, topic_id, KIND_LIST, t["area"], t["title"], t["question"], t["keywords"],
-         "", ST_FIXED, "", now_str(), token],
-        value_input_option="RAW",
-    )
-
-    def check(df2):
-        same = active(df2)[active(df2)["주제번호"] == topic_id].sort_values("_row")
-        if token not in same["token"].head(capacity).tolist():
-            return f"방금 다른 학생이 [{topic_id}] 주제를 먼저 신청했습니다. 다른 주제를 골라 주세요."
-        return None
-
-    ok, msg = _verify_after_write(token, sid, check)
-    clear_cache()
-    return (True, f"[{topic_id}] {t['title']} 주제 신청이 완료되었습니다.") if ok else (False, msg)
-
-
-def find_duplicate_title(title, df, exclude_token=None):
-    key = norm(title)
-    for t in TOPICS:
-        if norm(t["title"]) == key:
-            return f"목록에 있는 [{t['id']}] {t['title']} 주제와 같습니다. 목록 주제로 신청해 주세요."
-    others = active(df)
-    others = others[(others["구분"] == KIND_SELF) & (others["token"] != exclude_token)]
-    for _, r in others.iterrows():
-        if norm(r["주제명"]) == key:
-            return f"다른 학생이 이미 같은 제목의 자율 주제('{r['주제명']}')를 신청했습니다. 주제를 바꿔 주세요."
-    return None
-
-
-def apply_self(sid, name, area, title, question, keywords, reason):
-    err, df = _precheck_student(sid)
-    if err:
-        return False, err
-    dup = find_duplicate_title(title, df)
-    if dup:
-        return False, dup
-    token = uuid.uuid4().hex
-    topic_id = f"S-{sid}"
-    sel_ws().append_row(
-        [sid, name, topic_id, KIND_SELF, area, title, question, keywords,
-         reason, ST_PENDING, "", now_str(), token],
-        value_input_option="RAW",
-    )
-    ok, msg = _verify_after_write(
-        token, sid,
-        lambda df2: None if _first_with_title(df2, title) == token
-        else "방금 다른 학생이 같은 제목의 자율 주제를 먼저 신청했습니다. 주제를 바꿔 주세요.")
-    clear_cache()
-    return (True, "자율 주제를 제출했습니다. 담당 교수 승인 후 확정됩니다.") if ok else (False, msg)
-
-
-def _first_with_title(df, title):
-    same = active(df)[(active(df)["구분"] == KIND_SELF) & (active(df)["주제명"].map(norm) == norm(title))]
-    return same.sort_values("_row").iloc[0]["token"] if not same.empty else None
-
-
-def cancel(sid, name=None):
-    df = live(read_selections_fresh())
-    hit = df[df["학번"] == sid]
-    if name is not None:
-        hit = hit[hit["이름"] == name]
-    for tok in hit["token"]:
-        mark_by_token(tok, ST_CANCEL)
-    clear_cache()
-    return not hit.empty
-
-
-def update_row(token, **fields):
-    df = read_selections_fresh()
-    hit = df[df["token"] == token]
-    if hit.empty:
-        return False
-    r = int(hit.iloc[0]["_row"])
-    row = sel_ws().row_values(r)
-    if len(row) < col("token") or row[col("token") - 1] != token:
-        return False
-    for k, v in fields.items():
-        sel_ws().update_cell(r, col(k), v)
-    clear_cache()
-    return True
 
 
 def mask_name(name: str) -> str:
@@ -336,17 +209,19 @@ def file_tag(area):
 # ─────────────────────────────────────────────
 # 연결 확인
 # ─────────────────────────────────────────────
-if get_spreadsheet() is None:
+if not all(gas_conf()):
     st.title("🛡️ 컴퓨터보안 조사 보고서 과제")
-    st.error("구글 시트가 연결되지 않았습니다. `.streamlit/secrets.toml`에 "
-             "`[gcp_service_account]`와 `[gsheets] spreadsheet_url`을 넣어 주세요. (README.md 참고)")
+    st.error("저장소가 연결되지 않았습니다. Secrets에 `[gas]` url, token 을 넣어 주세요. (README.md 참고)")
     st.stop()
 
 try:
     settings = read_settings()
     sel = read_selections()
 except Exception as e:
-    st.error(f"구글 시트를 읽지 못했습니다. 시트를 서비스 계정 이메일과 '편집자'로 공유했는지 확인하세요.\n\n{e}")
+    st.error(f"저장소(구글 시트)를 읽지 못했습니다.\n\n{e}")
+    if st.button("다시 시도"):
+        clear_cache()
+        st.rerun()
     st.stop()
 
 capacity = int(settings.get("capacity", 1) or 1)
@@ -614,7 +489,7 @@ with tab_select:
                         st.error("확인란에 체크해 주세요.")
                     else:
                         with st.spinner("저장 중…"):
-                            ok, msg = apply_listed(sid, nm, opts[pick], capacity)
+                            ok, msg = apply_listed(sid, nm, opts[pick])
                         (st.success if ok else st.error)(msg)
                         if ok:
                             st.balloons()
@@ -646,10 +521,8 @@ with tab_select:
             else:
                 st.success(text + (f"\n\n교수 메모: {r['교수메모']}" if r["교수메모"] else ""))
         elif do_cancel:
-            if cancel(q_id.strip(), q_name.strip()):
-                st.success("신청을 취소했습니다. 주제가 다시 열렸습니다.")
-            else:
-                st.error("취소하지 못했습니다.")
+            ok, msg = cancel(q_id.strip(), q_name.strip())
+            (st.success if ok else st.error)(msg)
 
 
 # ─────────────────────────────────────────────
@@ -714,7 +587,7 @@ with tab_admin:
         if top2.button("로그아웃", width="stretch"):
             st.session_state["admin"] = False
             st.rerun()
-        sheet_url = secret("gsheets.spreadsheet_url")
+        sheet_url = secret("gas.sheet_url")
         if sheet_url:
             st.link_button("📗 구글 시트 열기", sheet_url)
 
@@ -764,12 +637,12 @@ with tab_admin:
                 if new_cap < max_now:
                     st.error(f"이미 {max_now}명이 신청한 주제가 있어 정원을 {new_cap}명으로 줄일 수 없습니다.")
                 else:
-                    set_setting("is_open", "1" if new_open else "0")
-                    set_setting("allow_self", "1" if new_self else "0")
-                    set_setting("capacity", new_cap)
-                    set_setting("deadline", new_deadline)
-                    clear_cache()
-                    st.rerun()
+                    ok, msg = save_settings({"is_open": "1" if new_open else "0",
+                                             "allow_self": "1" if new_self else "0",
+                                             "capacity": new_cap, "deadline": new_deadline})
+                    if ok:
+                        st.rerun()
+                    st.error(msg)
 
         with c2:
             st.subheader("🛠️ 개별 수정")
@@ -784,7 +657,6 @@ with tab_admin:
                 )
                 if st.button("이 학생 신청 취소 처리"):
                     mark_by_token(tok, ST_CANCEL)
-                    clear_cache()
                     st.rerun()
                 st.caption("목록 주제로 옮기기 (정원 무시, 교수 권한으로 배정)")
                 move_to = st.selectbox("옮길 주제", [t["id"] for t in TOPICS],
@@ -798,8 +670,5 @@ with tab_admin:
             st.subheader("⚠️ 전체 초기화")
             confirm = st.text_input("모든 신청을 지우려면 '초기화'라고 입력하세요")
             if st.button("전체 신청 삭제", disabled=confirm != "초기화"):
-                ws = sel_ws()
-                ws.clear()
-                ws.append_row(SEL_HEADER, value_input_option="RAW")
-                clear_cache()
+                reset_all()
                 st.rerun()
